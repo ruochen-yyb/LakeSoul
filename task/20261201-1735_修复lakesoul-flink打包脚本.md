@@ -39,11 +39,12 @@
 
 | 步骤 | 做法 | 理由 |
 |---|---|---|
+| 构建工具 | `MVN` 默认 `mvnd`（Maven Daemon），缺失时报错并给出安装方式；`MVN=mvn` 可回退 | 守护进程复用已预热的 JVM，省去每次 mvn 启动开销；模块链为线性（common → io-java → flink），`-T` 并行无收益，未加 |
 | 0 预检 | 打印 `java -version`；JDK 主版本 > 17 则终止；检查 `cargo`、`protoc` | Scala 2.12.15 在 JDK 21+ 上报 `bad constant pool index`（JDK 25 实测）；`rust/proto/build.rs` 依赖系统 protoc |
 | 1 清理 | 直接 `rm -rf` 各模块 `target`（含 Scala 增量缓存） | 不走 Maven reactor clean，避免 clean 阶段依赖解析 |
 | 2 Rust | `cargo build --release --all-features -p lakesoul-metadata-c -p lakesoul-io-c` 一次构建 | 与上游 CI 一致，只编译一次 |
-| 3/4 common、io-java | `mvn clean install -Pcross-build -DskipTests -Dmaven.test.skip=true` | 关闭 native-dev，仅拷贝 `.so`；install 到本地仓库 |
-| 5 flink（可选 spark） | `mvn clean package -DskipTests -Dmaven.test.skip=true`，`BUILD_SPARK=1` 追加 spark | 从本地仓库解析 SNAPSHOT |
+| 3/4 common、io-java | `"$MVN" clean install -Pcross-build -DskipTests -Dmaven.test.skip=true` | 关闭 native-dev，仅拷贝 `.so`；install 到本地仓库 |
+| 5 flink（可选 spark） | `"$MVN" clean package -DskipTests -Dmaven.test.skip=true`，`BUILD_SPARK=1` 追加 spark | 从本地仓库解析 SNAPSHOT |
 | 校验 | a) flink jar 无 `Test.class`；b) `liblakesoul_metadata_c.so` 含 `数据无价` ≥ 1，否则终止；c) `~/.m2` 中 common / io-java 的 `_remote.repositories` 命中 `>=`，否则终止 | 替换原无效校验，发布前硬性拦截未修复原生库与云端产物 |
 
 ## 实施
@@ -51,10 +52,11 @@
 - 重写 `lakesoul-flink-build.sh`，保留原中文注释/步骤风格与 `set -e`；`REVISION`、`SCALA_VERSION` 从根 pom 读取，`MAVEN_REPO` 可用环境变量覆盖。
 - `bash -n` 通过；Java 版本解析（8/11/17/25 样例）、pom 取值、`grep -c` 零匹配返回 0、`_remote.repositories` 正则、修复版 `.so` 标记计数均隔离验证通过。
 - 打包环境首次实测在预检阶段终止（缺少 `protoc`，prost-build 0.14.3 无内置 protoc，`entity.proto` 为 proto3）：预检报错补充安装提示，并按 `.cargo/config.toml` 是否指定 clang 链接器条件检查 `clang` / `ld.lld`，避免到链接阶段才失败。
+- 构建工具切换为 mvnd（默认，`MVN=mvn` 可回退）；本机 mvnd 1.0.6 + Maven 3.9.16 实测：`-Pcross-build` 下仅 `cross-build` 激活、不加 `-P` 则 `native-dev` 激活，与 mvn 行为一致。
 
 ## 验证方式
 
-1. 打包环境前置：JDK 17（就绪）、`protoc`、Rust stable；因当前分支**未合入 origin/main**，`.cargo/config.toml` 仍要求 `clang` + `lld`，需安装（合入上游后不再需要）。
+1. 打包环境前置：JDK 17（就绪）、`mvnd`（https://github.com/apache/maven-mvnd/releases）、`protoc`、Rust stable；因当前分支**未合入 origin/main**，`.cargo/config.toml` 仍要求 `clang` + `lld`，需安装（合入上游后不再需要）。
 2. 执行 `./lakesoul-flink-build.sh`（需要 spark 时 `BUILD_SPARK=1 ./lakesoul-flink-build.sh`），预期五个步骤全部完成，三项校验通过。
 3. 抽查 `~/.m2/repository/com/dmetasoul/lakesoul-common/3.0.0-SNAPSHOT/` 时间戳为本次构建，`_remote.repositories` 为 `>=`。
 

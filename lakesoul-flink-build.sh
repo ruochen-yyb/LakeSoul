@@ -19,6 +19,8 @@ echo ""
 REVISION=$(sed -n 's/.*<revision>\(.*\)<\/revision>.*/\1/p' pom.xml | head -1)
 SCALA_VERSION=$(sed -n 's/.*<scala.version>\(.*\)<\/scala.version>.*/\1/p' pom.xml | head -1)
 MAVEN_REPO="${MAVEN_REPO:-$HOME/.m2/repository}"
+# 构建工具：默认 mvnd（Maven Daemon，守护进程复用已预热的 JVM，省去每次 mvn 的启动开销）；可用 MVN=mvn 覆盖
+MVN="${MVN:-mvnd}"
 
 # ---------- 0. 环境预检 ----------
 echo "=== 环境预检 ==="
@@ -34,6 +36,14 @@ if [ "$JAVA_MAJOR" -gt 17 ]; then
     echo "错误: 当前 JDK 主版本为 ${JAVA_MAJOR}，Scala ${SCALA_VERSION} 不支持 JDK > 17，请切换到 JDK 11/17"
     exit 1
 fi
+if ! command -v "$MVN" >/dev/null 2>&1; then
+    echo "错误: 缺少 ${MVN}"
+    if [ "$MVN" = "mvnd" ]; then
+        echo "  安装: https://github.com/apache/maven-mvnd/releases 下载 maven-mvnd-*-distribution.zip，解压后将 bin 加入 PATH（或 sdk install mvnd）；也可 MVN=mvn ./lakesoul-flink-build.sh 回退"
+    fi
+    exit 1
+fi
+"$MVN" --version
 # rust/proto/build.rs 通过 prost-build 调用系统 protoc（Protocol Buffers 编译器，独立于 Rust 工具链）
 for cmd in cargo protoc; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -78,28 +88,28 @@ echo ""
 # ---------- 3. lakesoul-common ----------
 echo "步骤 3/5: 构建 lakesoul-common 并 install 到本地仓库..."
 cd lakesoul-common
-mvn clean install -Pcross-build -DskipTests -Dmaven.test.skip=true
+"$MVN" clean install -Pcross-build -DskipTests -Dmaven.test.skip=true
 cd ..
 
 # ---------- 4. native-io/lakesoul-io-java ----------
 echo ""
 echo "步骤 4/5: 构建 native-io/lakesoul-io-java 并 install 到本地仓库..."
 cd native-io/lakesoul-io-java
-mvn clean install -Pcross-build -DskipTests -Dmaven.test.skip=true
+"$MVN" clean install -Pcross-build -DskipTests -Dmaven.test.skip=true
 cd ../..
 
 # ---------- 5. lakesoul-flink（可选 spark） ----------
 echo ""
 echo "步骤 5/5: 构建 lakesoul-flink (从本地仓库解析 lakesoul-common / lakesoul-io-java ${REVISION})..."
 cd lakesoul-flink
-mvn clean package -DskipTests -Dmaven.test.skip=true
+"$MVN" clean package -DskipTests -Dmaven.test.skip=true
 cd ..
 
 if [ "${BUILD_SPARK:-0}" = "1" ]; then
     echo ""
     echo "步骤 5/5(续): 构建 lakesoul-spark..."
     cd lakesoul-spark
-    mvn clean package -DskipTests -Dmaven.test.skip=true
+    "$MVN" clean package -DskipTests -Dmaven.test.skip=true
     cd ..
 fi
 
