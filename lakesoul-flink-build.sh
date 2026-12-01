@@ -34,15 +34,28 @@ if [ "$JAVA_MAJOR" -gt 17 ]; then
     echo "错误: 当前 JDK 主版本为 ${JAVA_MAJOR}，Scala ${SCALA_VERSION} 不支持 JDK > 17，请切换到 JDK 11/17"
     exit 1
 fi
-# rust/proto/build.rs 通过 prost_build 调用系统 protoc
+# rust/proto/build.rs 通过 prost-build 调用系统 protoc（Protocol Buffers 编译器，独立于 Rust 工具链）
 for cmd in cargo protoc; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "错误: 缺少 ${cmd}，Rust 原生库构建需要"
+        if [ "$cmd" = "protoc" ]; then
+            echo "  安装: apt-get install -y protobuf-compiler  或  yum install -y protobuf-compiler  (需 >= 3.x 以支持 proto3)"
+        fi
         exit 1
     fi
 done
 cargo --version
 protoc --version
+# 当前 .cargo/config.toml 若指定 clang/lld 链接器，缺失时只会在编译后期的链接阶段才报错，这里提前拦截
+if grep -q 'linker = "clang"' .cargo/config.toml 2>/dev/null; then
+    for cmd in clang ld.lld; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            echo "错误: .cargo/config.toml 指定了 clang/lld 链接器，但缺少 ${cmd}"
+            echo "  安装: apt-get install -y clang lld  或  yum install -y clang lld"
+            exit 1
+        fi
+    done
+fi
 echo "revision=${REVISION}  scala=${SCALA_VERSION}  maven.local=${MAVEN_REPO}"
 echo ""
 

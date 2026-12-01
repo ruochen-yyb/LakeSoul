@@ -50,6 +50,7 @@
 
 - 重写 `lakesoul-flink-build.sh`，保留原中文注释/步骤风格与 `set -e`；`REVISION`、`SCALA_VERSION` 从根 pom 读取，`MAVEN_REPO` 可用环境变量覆盖。
 - `bash -n` 通过；Java 版本解析（8/11/17/25 样例）、pom 取值、`grep -c` 零匹配返回 0、`_remote.repositories` 正则、修复版 `.so` 标记计数均隔离验证通过。
+- 打包环境首次实测在预检阶段终止（缺少 `protoc`，prost-build 0.14.3 无内置 protoc，`entity.proto` 为 proto3）：预检报错补充安装提示，并按 `.cargo/config.toml` 是否指定 clang 链接器条件检查 `clang` / `ld.lld`，避免到链接阶段才失败。
 
 ## 验证方式
 
