@@ -81,7 +81,18 @@ sleep 2
 # ---------- 2. Rust 原生库 ----------
 echo "步骤 2/5: 构建 Rust 原生库 (lakesoul-metadata-c + lakesoul-io-c，一次构建)..."
 echo ""
-cargo build --release --all-features -p lakesoul-metadata-c -p lakesoul-io-c
+# Cargo workspace 位置兼容：uzs-dev 已把 workspace 提到仓库根（根目录 Cargo.toml，.cargo/config.toml 设 target-dir=rust/target）；
+# 其余分支 workspace 仍在 rust/。两种布局的产物都在 rust/target/release。
+if [ -f Cargo.toml ]; then
+    CARGO_WORKSPACE_DIR="."
+elif [ -f rust/Cargo.toml ]; then
+    CARGO_WORKSPACE_DIR="rust"
+else
+    echo "错误: 未找到 Cargo.toml（仓库根与 rust/ 均无），无法构建 Rust 原生库"
+    exit 1
+fi
+echo "cargo workspace: ${CARGO_WORKSPACE_DIR}"
+( cd "${CARGO_WORKSPACE_DIR}" && cargo build --release --all-features -p lakesoul-metadata-c -p lakesoul-io-c )
 ls -la rust/target/release/liblakesoul_metadata_c.so rust/target/release/liblakesoul_io_c.so
 echo ""
 
