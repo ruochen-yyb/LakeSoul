@@ -39,6 +39,8 @@ import org.apache.flink.table.runtime.typeutils.ArrayDataSerializer;
 import org.apache.flink.table.runtime.typeutils.RowDataSerializer;
 import org.apache.flink.table.types.logical.*;
 import org.apache.flink.types.RowKind;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
 import java.math.BigDecimal;
@@ -57,6 +59,11 @@ import static org.apache.flink.lakesoul.tool.LakeSoulSinkOptions.USE_CDC;
 import static org.apache.flink.lakesoul.types.ParseDocument.convertBSONToStruct;
 
 public class LakeSoulRecordConvert implements Serializable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(LakeSoulRecordConvert.class);
+
+    /** 无主键表兜底主键列名（目标端 hash 主键，每行随机 UUID）。 */
+    public static final String UZS_ID_COLUMN = "uzs_id";
 
     private static final long serialVersionUID = -3907477067300265746L;
     private final ZoneId serverTimeZone;
@@ -122,6 +129,17 @@ public class LakeSoulRecordConvert implements Serializable {
     }
 
     public LakeSoulRowDataWrapper toLakeSoulDataType(Schema sch, Struct value, TableId tableId, long tsMs, long sortField) throws Exception {
+        return toLakeSoulDataType(sch, value, tableId, tsMs, sortField, false);
+    }
+
+    /**
+     * Debezium Envelope → LakeSoul 行包装。
+     *
+     * @param uzsIdFallback 无主键表兜底：字段 0 注入随机 uzs_id 作 hash 主键；update 只取 after 作 insert 追加；
+     *                     delete 返回 null（调用方丢弃）。false 时行为与原来完全一致。
+     */
+    public LakeSoulRowDataWrapper toLakeSoulDataType(Schema sch, Struct value, TableId tableId, long tsMs, long sortField,
+                                                     boolean uzsIdFallback) throws Exception {
         LakeSoulRowDataWrapper.Builder builder = LakeSoulRowDataWrapper.newBuilder().setTableId(tableId)
                 .setUseCDC(useCDC).setCDCColumn(cdcColumn);
         boolean isMongoDDL = true;
@@ -174,11 +192,17 @@ public class LakeSoulRecordConvert implements Serializable {
         } else {
             Envelope.Operation op = getOperation(sch, value);
             Schema valueSchema = value.schema();
-            if (op == Envelope.Operation.CREATE || op == Envelope.Operation.READ) {
+            if (uzsIdFallback && op == Envelope.Operation.DELETE) {
+                // 无主键表无稳定 key 可删除：delete 不入湖（BinarySourceRecord 已先行拦截，此处兜底）
+                return null;
+            }
+            if (op == Envelope.Operation.CREATE || op == Envelope.Operation.READ
+                    || (uzsIdFallback && op == Envelope.Operation.UPDATE)) {
+                // 无主键表的 update 只取 after 作新行追加（新 uzs_id），旧版本保留，下游按 __sort_filed__ 取最新
                 Schema afterSchema = valueSchema.field(Envelope.FieldName.AFTER).schema();
                 Struct after = value.getStruct(Envelope.FieldName.AFTER);
-                RowData insert = convert(after, afterSchema, RowKind.INSERT, sortField);
-                RowType rt = toFlinkRowType(afterSchema,false);
+                RowData insert = convert(after, afterSchema, RowKind.INSERT, sortField, uzsIdFallback);
+                RowType rt = toFlinkRowType(afterSchema,false, uzsIdFallback);
                 insert.setRowKind(RowKind.INSERT);
                 builder.setOperation("insert").setAfterRowData(insert).setAfterType(rt);
             } else if (op == Envelope.Operation.DELETE) {
@@ -231,22 +255,38 @@ public class LakeSoulRecordConvert implements Serializable {
     }
 
     public RowType toFlinkRowType(Schema schema, boolean isMongoDDL) {
-        int arity = schema.fields().size() + 1;
+        return toFlinkRowType(schema, isMongoDDL, false);
+    }
+
+    /**
+     * Debezium value schema → Flink RowType：源列（名字按 db_type 规范化）+ __sort_filed__ + rowKinds（useCDC 时）。
+     *
+     * @param uzsIdFallback 无主键表兜底：字段 0 注入 {@value #UZS_ID_COLUMN} VARCHAR NOT NULL 作 hash 主键，其余列整体后移；
+     *                     {@link #convert(Struct, Schema, RowKind, long, boolean)} 必须用相同 flag 以保证列序一致
+     */
+    public RowType toFlinkRowType(Schema schema, boolean isMongoDDL, boolean uzsIdFallback) {
+        int dataFields = schema.fields().size();
+        int offset = uzsIdFallback ? 1 : 0;
+        int arity = dataFields + 1 + offset;
         if (useCDC) ++arity;
         String[] colNames = new String[arity];
         LogicalType[] colTypes = new LogicalType[arity];
+        if (uzsIdFallback) {
+            colNames[0] = UZS_ID_COLUMN;
+            colTypes[0] = new VarCharType(false, Integer.MAX_VALUE);
+        }
         List<Field> fieldNames = schema.fields();
-        for (int i = 0; i < (useCDC ? arity - 2 : arity - 1); i++) {
+        for (int i = 0; i < dataFields; i++) {
             Field item = fieldNames.get(i);
-            colNames[i] = normalizeFieldName(item.name());
+            colNames[i + offset] = normalizeFieldName(item.name());
             if (isMongoDDL){
-                colTypes[i] = convertToLogical(item.schema(), !item.name().equals("_id"));
+                colTypes[i + offset] = convertToLogical(item.schema(), !item.name().equals("_id"));
             }else {
-                colTypes[i] = convertToLogical(item.schema(), item.schema().isOptional());
+                colTypes[i + offset] = convertToLogical(item.schema(), item.schema().isOptional());
             }
         }
-        colNames[useCDC ? arity - 2 : arity - 1] = SORT_FIELD;
-        colTypes[useCDC ? arity - 2 : arity - 1] = new BigIntType();
+        colNames[dataFields + offset] = SORT_FIELD;
+        colTypes[dataFields + offset] = new BigIntType();
         if (useCDC) {
             colNames[arity - 1] = cdcColumn;
             colTypes[arity - 1] = new VarCharType(false, Integer.MAX_VALUE);
@@ -311,15 +351,24 @@ public class LakeSoulRecordConvert implements Serializable {
             case ARRAY:
                 return new ArrayType(nullable, Objects.requireNonNull(primitiveLogicalType(fieldSchema.valueSchema(), nullable)));
             case BYTES:
-                Map<String, String> paras = fieldSchema.parameters();
-                int byteLen = Integer.MAX_VALUE;
-                if (null != paras) {
-                    int len = Integer.parseInt(paras.get("length"));
-                    byteLen = len / 8 + (len % 8 == 0 ? 0 : 1);
-                }
-                return new VarBinaryType(nullable, byteLen);
+                return new VarBinaryType(nullable, byteLengthFromSchema(fieldSchema));
             default:
-                return null;
+                // 未知基础类型（MAP 等）兜底 STRING，不中断任务
+                return new VarCharType(nullable, Integer.MAX_VALUE);
+        }
+    }
+
+    /** BYTES/Bits 列长度（schema parameters.length，单位位），缺失或非法时取 Integer.MAX_VALUE。 */
+    private static int byteLengthFromSchema(Schema fieldSchema) {
+        Map<String, String> paras = fieldSchema == null ? null : fieldSchema.parameters();
+        if (paras == null || paras.get("length") == null) {
+            return Integer.MAX_VALUE;
+        }
+        try {
+            int len = Integer.parseInt(paras.get("length"));
+            return len <= 0 ? Integer.MAX_VALUE : len / 8 + (len % 8 == 0 ? 0 : 1);
+        } catch (NumberFormatException e) {
+            return Integer.MAX_VALUE;
         }
     }
 
@@ -342,12 +391,10 @@ public class LakeSoulRecordConvert implements Serializable {
             case NanoTimestamp.SCHEMA_NAME:
                 return new LocalZonedTimestampType(nullable, 9);
             case Decimal.LOGICAL_NAME:
-                Map<String, String> paras = fieldSchema.parameters();
-                if (paras.get("connect.decimal.precision") == null){
-                    return new DecimalType(nullable, 38, 30);
-                }else {
-                    return new DecimalType(nullable, Integer.parseInt(paras.get("connect.decimal.precision")), Integer.parseInt(paras.get("scale")));
-                }
+            case VariableScaleDecimal.LOGICAL_NAME:
+                // 用户决策：DECIMAL/NUMERIC（含 bigint unsigned 在 precise 模式下的 Decimal(20,0)）一律落 STRING，
+                // 写入侧 toPlainString 文本化（见 toFallbackText），规避 p>38 / 精度溢出
+                return new VarCharType(nullable, Integer.MAX_VALUE);
             case Date.SCHEMA_NAME:
                 return new DateType(nullable);
             case Year.SCHEMA_NAME:
@@ -357,18 +404,12 @@ public class LakeSoulRecordConvert implements Serializable {
             case com.ververica.cdc.connectors.shaded.org.apache.kafka.connect.data.Timestamp.LOGICAL_NAME:
                 return new LocalZonedTimestampType(nullable, LocalZonedTimestampType.DEFAULT_PRECISION);
             case Geometry.LOGICAL_NAME:
-            case VariableScaleDecimal.LOGICAL_NAME:
-                return new DecimalType(nullable, 38, 30);
             case Point.LOGICAL_NAME:
-                paras = fieldSchema.field("wkb").schema().parameters();
-                int byteLen = Integer.MAX_VALUE;
-                if (null != paras) {
-                    int len = Integer.parseInt(paras.get("length"));
-                    byteLen = len / 8 + (len % 8 == 0 ? 0 : 1);
-                }
-                return new VarBinaryType(nullable, byteLen);
+                // 空间类型无 LakeSoul 对应类型：兜底 STRING（WKB 的 Base64，见 toFallbackText）
+                return new VarCharType(nullable, Integer.MAX_VALUE);
             default:
-                return null;
+                // 未知逻辑类型兜底 STRING，不中断任务
+                return new VarCharType(nullable, Integer.MAX_VALUE);
         }
     }
 
@@ -432,26 +473,43 @@ public class LakeSoulRecordConvert implements Serializable {
     }
 
     public RowData convert(Struct struct, Schema schema, RowKind rowKind, long sortField) throws Exception {
+        return convert(struct, schema, rowKind, sortField, false);
+    }
+
+    /**
+     * Debezium Struct → BinaryRowData，列序与 {@link #toFlinkRowType(Schema, boolean, boolean)} 严格一致。
+     *
+     * @param uzsIdFallback 字段 0 写入随机 UUID（无主键表兜底主键），其余列整体后移
+     */
+    public RowData convert(Struct struct, Schema schema, RowKind rowKind, long sortField, boolean uzsIdFallback)
+            throws Exception {
         if (struct == null) {
             return null;
         }
-        int arity = schema.fields().size() + 1; // for extra event sortField
+        int dataFields = schema.fields().size();
+        int offset = uzsIdFallback ? 1 : 0;
+        int arity = dataFields + 1 + offset; // for extra event sortField
         if (useCDC) ++arity; // for extra cdc op (RowKind) field
         List<Field> fieldNames = schema.fields();
         BinaryRowData row = new BinaryRowData(arity);
         BinaryRowWriter writer = new BinaryRowWriter(row);
-        for (int i = 0; i < (useCDC ? arity - 2 : arity - 1); i++) {
+        if (uzsIdFallback) {
+            writer.writeString(0, StringData.fromString(UUID.randomUUID().toString()));
+        }
+        for (int i = 0; i < dataFields; i++) {
             Field field = fieldNames.get(i);
             String fieldName = field.name();
             Object fieldValue = struct.getWithoutDefault(fieldName);
             if (fieldValue == null) {
-                writer.setNullAt(i);
+                writer.setNullAt(i + offset);
                 continue;
             }
             Schema fieldSchema = schema.field(fieldName).schema();
-            sqlSchemaAndFieldWrite(writer, i, fieldValue, fieldSchema, serverTimeZone);
+            // 写入按映射后的目标类型决策：映射层 STRING 兜底的列，写入层同步文本化
+            sqlSchemaAndFieldWrite(writer, i + offset, fieldValue, fieldSchema, serverTimeZone,
+                    convertToLogical(fieldSchema, fieldSchema.isOptional()));
         }
-        writer.writeLong(useCDC ? arity - 2 : arity - 1, sortField);
+        writer.writeLong(dataFields + offset, sortField);
         writer.writeRowKind(rowKind);
         if (useCDC) {
             setCDCRowKindField(writer, rowKind, arity - 1);
@@ -489,7 +547,8 @@ public class LakeSoulRecordConvert implements Serializable {
             String nestedFieldName = field.name();
             Schema nestedFieldType = nestedSchema.field(nestedFieldName).schema();
             Object nestedFieldValue = nestedStruct.getWithoutDefault(nestedFieldName);
-            sqlSchemaAndFieldWrite(nestedWriter, i, nestedFieldValue,nestedFieldType, serverTimeZone);
+            sqlSchemaAndFieldWrite(nestedWriter, i, nestedFieldValue,nestedFieldType, serverTimeZone,
+                    convertToLogical(nestedFieldType, nestedFieldType.isOptional()));
         }
         nestedWriter.complete();
         RowDataSerializer rowDataSerializer = new RowDataSerializer();
@@ -501,10 +560,89 @@ public class LakeSoulRecordConvert implements Serializable {
     }
 
     public void sqlSchemaAndFieldWrite(BinaryRowWriter writer, int index, Object fieldValue, Schema fieldSchema, ZoneId serverTimeZone) {
+        sqlSchemaAndFieldWrite(writer, index, fieldValue, fieldSchema, serverTimeZone,
+                convertToLogical(fieldSchema, fieldSchema.isOptional()));
+    }
+
+    /**
+     * 按列写入。{@code mapped} 为该列经 {@link #convertToLogical} 映射后的目标 LogicalType：
+     * 目标为 VARCHAR 而 Debezium 类型并非原生字符串类（DECIMAL / 空间类型 / 未知类型兜底）时统一文本化写入，
+     * 保证写入层与映射层的 STRING 兜底一致；其余走原有按 Debezium 类型的写入分支。
+     */
+    public void sqlSchemaAndFieldWrite(BinaryRowWriter writer, int index, Object fieldValue, Schema fieldSchema,
+                                       ZoneId serverTimeZone, LogicalType mapped) {
+        if (fieldValue == null) {
+            writer.setNullAt(index);
+            return;
+        }
+        if (mapped != null && mapped.getTypeRoot() == LogicalTypeRoot.VARCHAR && !isNativeStringDebeziumType(fieldSchema)) {
+            writeString(writer, index, toFallbackText(fieldValue, fieldSchema));
+            return;
+        }
         if (isPrimitiveType(fieldSchema)) {
             primitiveTypeWrite(writer, index, fieldValue, fieldSchema);
         } else {
             otherTypeWrite(writer, index, fieldValue, fieldSchema, serverTimeZone);
+        }
+    }
+
+    /** Debezium 值本身就是字符串的类型（基础 STRING 与 Enum/EnumSet/Json 逻辑类型），不需要文本化。 */
+    private boolean isNativeStringDebeziumType(Schema fieldSchema) {
+        if (isPrimitiveType(fieldSchema)) {
+            return fieldSchema.type() == Schema.Type.STRING;
+        }
+        String name = fieldSchema.name();
+        return Enum.LOGICAL_NAME.equals(name) || EnumSet.LOGICAL_NAME.equals(name) || Json.LOGICAL_NAME.equals(name);
+    }
+
+    /**
+     * STRING 兜底列的文本化口径：DECIMAL 走 {@code toPlainString}（不出现科学计数法），
+     * 二进制与空间类型（Geometry/Point 取 wkb）走 Base64，其余 {@code String.valueOf}。永不抛异常。
+     */
+    static String toFallbackText(Object value, Schema fieldSchema) {
+        try {
+            String logicalName = fieldSchema == null ? null : fieldSchema.name();
+            if (Decimal.LOGICAL_NAME.equals(logicalName) || VariableScaleDecimal.LOGICAL_NAME.equals(logicalName)) {
+                if (value instanceof byte[]) {
+                    return Decimal.toLogical(fieldSchema, (byte[]) value).toPlainString();
+                }
+                if (value instanceof Struct) {
+                    return VariableScaleDecimal.toLogical((Struct) value)
+                            .getDecimalValue().orElse(BigDecimal.ZERO).toPlainString();
+                }
+                if (value instanceof BigDecimal) {
+                    return ((BigDecimal) value).toPlainString();
+                }
+                return String.valueOf(value);
+            }
+            if (value instanceof Struct) {
+                Struct struct = (Struct) value;
+                if (struct.schema().field("wkb") != null) {
+                    Object wkb = struct.getWithoutDefault("wkb");
+                    if (wkb instanceof byte[]) {
+                        return Base64.getEncoder().encodeToString((byte[]) wkb);
+                    }
+                    if (wkb instanceof ByteBuffer) {
+                        ByteBuffer byteBuffer = (ByteBuffer) wkb;
+                        byte[] bytes = new byte[byteBuffer.remaining()];
+                        byteBuffer.get(bytes);
+                        return Base64.getEncoder().encodeToString(bytes);
+                    }
+                }
+                return String.valueOf(value);
+            }
+            if (value instanceof byte[]) {
+                return Base64.getEncoder().encodeToString((byte[]) value);
+            }
+            if (value instanceof ByteBuffer) {
+                ByteBuffer byteBuffer = (ByteBuffer) value;
+                byte[] bytes = new byte[byteBuffer.remaining()];
+                byteBuffer.get(bytes);
+                return Base64.getEncoder().encodeToString(bytes);
+            }
+            return String.valueOf(value);
+        } catch (RuntimeException e) {
+            return String.valueOf(value);
         }
     }
 
@@ -545,7 +683,8 @@ public class LakeSoulRecordConvert implements Serializable {
 //                    writeRow(writer, index, fieldValue);
 //                    break;
                 default:
-                    throw new UnsupportedOperationException("LakeSoul doesn't support type: " + fieldSchema.type());
+                    // 未知基础类型兜底 STRING 文本化，不中断任务
+                    writeString(writer, index, toFallbackText(fieldValue, fieldSchema));
             }
         }
     }
@@ -589,17 +728,10 @@ public class LakeSoulRecordConvert implements Serializable {
                 writeLong(writer, index, fieldValue);
                 break;
 
-            // Geometry and Point can not support now
-//            case Geometry.LOGICAL_NAME:
-//                Object object = convertToGeometry(fieldValue, fieldSchema);
-//                writeBinary(writer, index, object);
-//                break;
-//            case Point.LOGICAL_NAME:
-//                object = convertToPoint(fieldValue, fieldSchema);
-//                writeBinary(writer, index, object);
-//                break;
+            // Geometry and Point are mapped to STRING (Base64 of wkb) by convertToLogical and written via toFallbackText
             default:
-                throw new UnsupportedOperationException("LakeSoul doesn't support type: " + fieldSchema.name());
+                // 未知逻辑类型兜底 STRING 文本化，不中断任务
+                writeString(writer, index, toFallbackText(fieldValue, fieldSchema));
         }
     }
 
@@ -648,8 +780,15 @@ public class LakeSoulRecordConvert implements Serializable {
     }
 
     public void writeDecimal(BinaryRowWriter writer, int index, Object dbzObj, Schema schema) {
-        DecimalData data = (DecimalData) convertToDecimal(dbzObj, schema);
-        writer.writeDecimal(index, data, data.precision());
+        try {
+            DecimalData data = (DecimalData) convertToDecimal(dbzObj, schema);
+            writer.writeDecimal(index, data, data.precision());
+        } catch (ArithmeticException | NumberFormatException e) {
+            // DECIMAL 已在映射层兜底为 STRING，此处仅防御：溢出/非法数字置 null + WARN，不中断任务
+            LOG.warn("LakeSoul CDC decimal value overflow, written as null. schema={}, value type={}, error={}",
+                    schema.name(), dbzObj.getClass().getSimpleName(), e.getMessage());
+            writer.setNullAt(index);
+        }
     }
 
     public Object convertToDate(Object dbzObj, Schema schema) {

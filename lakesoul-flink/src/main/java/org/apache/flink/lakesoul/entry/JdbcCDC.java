@@ -31,6 +31,9 @@ import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.environment.ExecutionCheckpointingOptions;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.catalog.ObjectPath;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -39,9 +42,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +62,25 @@ import static org.apache.flink.lakesoul.tool.LakeSoulSinkOptions.SOURCE_PARALLEL
 import static org.apache.flink.lakesoul.tool.LakeSoulSinkOptions.WAREHOUSE_PATH;
 
 public class JdbcCDC {
+    private static final Logger LOG = LoggerFactory.getLogger(JdbcCDC.class);
+
+    /**
+     * 无主键表快照分片键优先类型白名单：可做 MIN/MAX 范围比较、切分友好（数值/时间/定长字符串）。
+     */
+    private static final Set<String> CHUNK_KEY_PREFERRED_TYPES = new HashSet<>(Arrays.asList(
+            "tinyint", "smallint", "mediumint", "int", "integer", "bigint",
+            "decimal", "numeric", "float", "double", "real",
+            "date", "datetime", "timestamp", "time", "year",
+            "char", "varchar"));
+
+    /**
+     * 不能作分片键的类型：JSON/空间类型无法稳定做范围比较，bit/binary/blob 值不适合切分。
+     */
+    private static final Set<String> CHUNK_KEY_FORBIDDEN_TYPES = new HashSet<>(Arrays.asList(
+            "json", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring",
+            "multipolygon", "geometrycollection",
+            "bit", "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"));
+
     private static String host;
     private static String dbName;
     private static String userName;
@@ -245,6 +272,27 @@ public class JdbcCDC {
                 includeTables,
                 excludeTables);
 
+        // 无主键表：Flink CDC 3.x 增量快照对无主键表要求显式指定分片键列（scan.incremental.snapshot.chunk.key-column），
+        // 否则快照阶段直接报错。这里自动为每张无主键表选一个 NOT NULL 列做分片键；选不到的表无法快照，
+        // 排除并 WARN，避免整库任务因一张表失败。目标端以 uzs_id 作主键（见 BinarySourceRecord/LakeSoulRecordConvert）。
+        List<String> excludedNoPkTables = new ArrayList<>();
+        Map<String, String> chunkKeyColumns = findNoPkChunkKeyColumns(
+                dbName, host, port, userName, passWord,
+                tableNamesOf(capturedTables, dbName), excludedNoPkTables);
+        if (!excludedNoPkTables.isEmpty()) {
+            Set<String> excluded = new HashSet<>(excludedNoPkTables);
+            capturedTables = Arrays.stream(capturedTables)
+                    .filter(t -> !excluded.contains(tableNameOf(t, dbName)))
+                    .toArray(String[]::new);
+            LOG.warn("MySQL tables without primary key are excluded from CDC: no usable NOT NULL chunk key column "
+                    + "or source table already has uzs_id column. tables={}", excludedNoPkTables);
+            if (capturedTables.length == 0) {
+                throw new IllegalArgumentException(
+                        "No tables to capture after excluding no-primary-key tables without chunk key column: "
+                                + excludedNoPkTables);
+            }
+        }
+
         MySqlSourceBuilder<BinarySourceRecord> sourceBuilder = MySqlSource.<BinarySourceRecord>builder()
                 .hostname(host)
                 .port(port)
@@ -254,6 +302,11 @@ public class JdbcCDC {
                 // .scanNewlyAddedTableEnabled(true)
                 .username(userName)
                 .password(passWord);
+        for (Map.Entry<String, String> entry : chunkKeyColumns.entrySet()) {
+            sourceBuilder.chunkKeyColumn(new ObjectPath(dbName, entry.getKey()), entry.getValue());
+            LOG.info("MySQL table without primary key uses chunk key column for incremental snapshot. "
+                    + "table={}, chunkKeyColumn={}", entry.getKey(), entry.getValue());
+        }
         sourceBuilder.deserializer(new BinaryDebeziumDeserializationSchema(lakeSoulRecordConvert,
                 // conf.getString(WAREHOUSE_PATH)));
                 conf.getString(WAREHOUSE_PATH), conf));
@@ -464,6 +517,140 @@ public class JdbcCDC {
         }
 
         return finalTables.toArray(new String[0]);
+    }
+
+    // ------------------------------------------------------------------------
+    //  无主键表快照分片键自动选择（Flink CDC 3.x：scan.incremental.snapshot.chunk.key-column）
+    // ------------------------------------------------------------------------
+
+    /** information_schema.columns 单列元数据（表名、列名、类型、是否可空、序号）。 */
+    static final class MySqlColumnMeta {
+        final String table;
+        final String name;
+        final String dataType;
+        /** information_schema.columns.is_nullable = 'YES'。 */
+        final boolean nullable;
+        final int ordinal;
+
+        MySqlColumnMeta(String table, String name, String dataType, boolean nullable, int ordinal) {
+            this.table = table;
+            this.name = name;
+            this.dataType = dataType;
+            this.nullable = nullable;
+            this.ordinal = ordinal;
+        }
+    }
+
+    /**
+     * 为一张无主键表挑选快照分片键列（入列已按 ordinal 排序）。
+     *
+     * <p>Flink CDC 增量快照按分片键 MIN/MAX 范围切分，NULL 值不在任何区间内会被静默跳过，因此必须 NOT NULL。
+     * 优先白名单类型（数值/时间/定长字符串），其次任意 NOT NULL 且不在禁止列表中的列；都不满足返回 null。</p>
+     */
+    static String selectChunkKeyColumn(List<MySqlColumnMeta> columns) {
+        String fallback = null;
+        for (MySqlColumnMeta column : columns) {
+            if (column.nullable) {
+                continue;
+            }
+            String type = column.dataType == null ? "" : column.dataType.toLowerCase(Locale.ROOT);
+            if (CHUNK_KEY_PREFERRED_TYPES.contains(type)) {
+                return column.name;
+            }
+            if (fallback == null && !CHUNK_KEY_FORBIDDEN_TYPES.contains(type)) {
+                fallback = column.name;
+            }
+        }
+        return fallback;
+    }
+
+    /**
+     * 查询 information_schema，为无主键表挑选快照分片键列。
+     *
+     * @param capturedTableNames 纳管表名（不含 db 前缀）
+     * @param excluded           出参：无主键但选不到可用列、或源表已有 uzs_id 列的表
+     * @return key=表名，value=选中的分片键列名
+     */
+    static Map<String, String> findNoPkChunkKeyColumns(
+            String dbName,
+            String host,
+            int port,
+            String userName,
+            String passWord,
+            List<String> capturedTableNames,
+            List<String> excluded) {
+        String jdbcUrl = String.format(
+                "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true",
+                host,
+                port,
+                dbName);
+        Set<String> captured = new HashSet<>(capturedTableNames);
+        Set<String> pkTables = new HashSet<>();
+        Map<String, List<MySqlColumnMeta>> columnsByTable = new LinkedHashMap<>();
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, userName, passWord)) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT DISTINCT table_name FROM information_schema.key_column_usage "
+                            + "WHERE table_schema = ? AND constraint_name = 'PRIMARY'")) {
+                ps.setString(1, dbName);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        pkTables.add(rs.getString(1));
+                    }
+                }
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT table_name, column_name, data_type, is_nullable, ordinal_position "
+                            + "FROM information_schema.columns WHERE table_schema = ? "
+                            + "ORDER BY table_name, ordinal_position")) {
+                ps.setString(1, dbName);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String table = rs.getString(1);
+                        if (!captured.contains(table) || pkTables.contains(table)) {
+                            continue;
+                        }
+                        columnsByTable.computeIfAbsent(table, k -> new ArrayList<>()).add(new MySqlColumnMeta(
+                                table, rs.getString(2), rs.getString(3),
+                                "YES".equalsIgnoreCase(rs.getString(4)), rs.getInt(5)));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException(
+                    "Failed to inspect MySQL primary keys / columns via JDBC url=" + jdbcUrl, e);
+        }
+
+        Map<String, String> result = new LinkedHashMap<>();
+        for (String table : capturedTableNames) {
+            if (pkTables.contains(table)) {
+                continue;
+            }
+            List<MySqlColumnMeta> columns =
+                    columnsByTable.getOrDefault(table, Collections.emptyList());
+            boolean hasUzsId = columns.stream().anyMatch(
+                    c -> LakeSoulRecordConvert.UZS_ID_COLUMN.equalsIgnoreCase(c.name));
+            String chunkKey = hasUzsId ? null : selectChunkKeyColumn(columns);
+            if (chunkKey == null) {
+                excluded.add(table);
+            } else {
+                result.put(table, chunkKey);
+            }
+        }
+        return result;
+    }
+
+    /** "db.table" 清单 → 纯表名清单。 */
+    private static List<String> tableNamesOf(String[] capturedTables, String dbName) {
+        List<String> names = new ArrayList<>(capturedTables.length);
+        for (String captured : capturedTables) {
+            names.add(tableNameOf(captured, dbName));
+        }
+        return names;
+    }
+
+    private static String tableNameOf(String captured, String dbName) {
+        String prefix = dbName + ".";
+        return captured.startsWith(prefix) ? captured.substring(prefix.length()) : captured;
     }
 
     /**

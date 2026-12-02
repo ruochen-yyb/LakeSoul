@@ -71,3 +71,15 @@
 - [x] 12.3 修改代码：`LakeSoulRecordConvert` 下沉字段名小写逻辑，覆盖顶层与嵌套字段 schema
 - [x] 12.4 修改代码：`BinarySourceRecord` 中 MySQL CDC 主键字段名同步转小写，保证与 `RowType` 一致
 - [x] 12.5 执行快速静态检查：仅检查本次改动文件的诊断
+
+---
+
+## 13. JdbcCDC（mysql）无主键表 uzs_id 兜底 + 异常类型 STRING 兜底
+
+- [x] 13.1 无主键表快照分片键：启动时查询 `information_schema`（`key_column_usage` 判主键、`columns` 取候选），为每张无主键表选 NOT NULL 列作 `scan.incremental.snapshot.chunk.key-column`（`MySqlSourceBuilder.chunkKeyColumn`）；选不到或源表已有 `uzs_id` 的表排除并 WARN
+- [x] 13.2 `BinarySourceRecord`：`keySchema == null`（无主键表）不再 NPE，`primaryKeys = [uzs_id]`；delete 事件丢弃并限频 WARN
+- [x] 13.3 `LakeSoulRecordConvert`：`toFlinkRowType / convert / toLakeSoulDataType` 新增 `uzsIdFallback` 重载，字段 0 注入 `uzs_id VARCHAR NOT NULL`（随机 UUID）；无主键表 update 只取 after 作 insert 追加
+- [x] 13.4 类型兜底（映射层）：`DECIMAL/NUMERIC`（含 bigint unsigned）、`geometry/point`、`VariableScaleDecimal`、未知基础/逻辑类型一律 `VARCHAR`；BYTES/Point length 参数缺失保护；`convertToLogical` 永不返回 null / 抛异常
+- [x] 13.5 类型兜底（写入层）：按映射后的目标类型决策，VARCHAR 兜底列统一文本化（DECIMAL `toPlainString`、二进制/空间 WKB Base64）；`writeDecimal` 溢出置 null + WARN
+- [x] 13.6 单测：`LakeSoulRecordConvertTest`（类型兜底 + uzs_id）、`BinarySourceRecordTest`（无 key schema）、`JdbcCDCTest`（分片键选择），纯 JVM 不依赖集群/原生库
+- [x] 13.7 文档：`README.md` 新增小节；根目录 `Flink-CDC-整库千表同步.md` 新增行为说明与 FAQ

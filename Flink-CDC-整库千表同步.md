@@ -138,7 +138,25 @@ flink run -c org.apache.flink.lakesoul.entry.JdbcCDC $LAKESOUL_FLINK_JAR \
   --naming.case preserve
 ```
 
+## MySQL 无主键表与异常类型兜底（JdbcCDC mysql 分支）
+
+- 无主键表：自动选择 NOT NULL 分片键列（Flink CDC 增量快照要求），目标表以 `uzs_id`（随机 UUID）作主键；追加式语义（update 追加新行、delete 丢弃），下游按 `__sort_filed__` 取最新。
+- 选不到分片键列或源表已有 `uzs_id` 列的无主键表会被排除并 WARN。
+- `DECIMAL/NUMERIC`、空间类型（WKB 的 Base64）、未知类型一律落 STRING，不再中断作业；详见 `lakesoul-flink/README.md`。
+
 ## 常见问题与排查
+- 启动或快照阶段报 `'scan.incremental.snapshot.chunk.key-column' must be set when the table doesn't have primary keys`：
+  - 原因：Flink CDC 3.x 增量快照对无主键表要求显式分片键列。
+  - 处理：`JdbcCDC` 已自动为无主键表选择 NOT NULL 分片键列；若日志出现 `MySQL tables without primary key are excluded from CDC`，说明该表没有可用 NOT NULL 列（或已有 `uzs_id` 列），需为源表加 NOT NULL 列/主键，或从 `--source_db.include_tables` 中移除。
+
+- 无主键表源端 DELETE 后目标表数据未减少：
+  - 原因：无主键表采用追加式语义，没有稳定 key 可供删除，delete 事件被丢弃并限频 WARN。
+  - 处理：下游按 `__sort_filed__` 取每行最新版本；需要删除语义请为源表加主键。
+
+- 提交时报 `Change of primary key column of table ... is forbidden`：
+  - 原因：目标 LakeSoul 表已存在且主键集合与本次不同（例如早期由官方链路为无主键表建的非 hash 表）。
+  - 处理：删除目标表后重建，或改用新的 `--naming.target_namespace`。
+
 - 启动时报 `NoClassDefFoundError`（如 `OracleSourceBuilder`）：
   - 原因：`JdbcCDC` 对各 CDC connector 有编译期引用；若 `$FLINK_HOME/lib` 缺少任一 connector jar，JVM 类加载可能失败。
   - 处理：将所需 CDC connector jar 放入 `$FLINK_HOME/lib` 并重启集群。

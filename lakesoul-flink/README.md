@@ -10,6 +10,21 @@
 
 说明：旧入口 `MysqlCdc` 已标注弃用（仅为兼容保留），后续建议统一使用 `JdbcCDC`。
 
+### 无主键表（uzs_id 兜底）与异常类型（STRING 兜底）
+
+`JdbcCDC`（`--source_db.db_type mysql`）对"不合法"的源表兜底，不再因一张表/一列异常导致整库作业失败：
+
+- **无主键表 → `uzs_id` 兜底**：Flink CDC 3.x 增量快照要求无主键表必须指定分片键列，否则快照阶段直接报错
+  `'scan.incremental.snapshot.chunk.key-column' must be set when the table doesn't have primary keys`。
+  作业启动时自动为每张无主键表挑一个 **NOT NULL** 列做快照分片键（优先 `tinyint~bigint/decimal/float/double/date/datetime/timestamp/time/year/char/varchar`，
+  其次任意 NOT NULL 且非 `json/空间类型/bit/binary/blob` 的列），日志：`MySQL table without primary key uses chunk key column ... table=..., chunkKeyColumn=...`。
+  - 选不到可用列、或源表已有 `uzs_id` 列的无主键表会被**排除**并 WARN：`MySQL tables without primary key are excluded from CDC ...`。
+  - 目标表以 `uzs_id`（每行随机 UUID）作 hash 主键并开启 `use_cdc`，列顺序：`uzs_id, 源列..., __sort_filed__, rowKinds`。
+  - 语义为**追加式**：快照/insert/update 每条都是新行（update 后新旧版本并存，下游按 `__sort_filed__` 取最新）；**delete 事件丢弃**并限频 WARN（无稳定 key 可删）。
+- **异常类型 → STRING**：`DECIMAL/NUMERIC`（含 `bigint unsigned`）、`geometry/point` 等空间类型（WKB 的 Base64）、未知逻辑/基础类型一律落 `VARCHAR`，
+  不再抛 `LakeSoul doesn't support type` / `DecimalType` 精度异常；正常可映射类型保持不变。
+  - 已存在的目标表若 DECIMAL 列类型发生变化，会经自动 schema change 转为 VARCHAR；若 DECIMAL 是主键列则无法变更，需删表重建。
+
 ### 入湖命名规范（目标库名 / 表名前缀）
 
 `JdbcCDC`（mysql 分支）支持通过现有的 `naming.*` 参数统一规范入湖的 **namespace（库名）** 和 **表名**：
